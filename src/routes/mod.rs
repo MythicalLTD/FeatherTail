@@ -16,6 +16,7 @@ pub mod ui;
 
 #[derive(Clone)]
 pub struct AppState {
+    pub guard: Arc<crate::guard::Guard>,
     pub daemon_name: String,
     pub config_path: String,
     pub api_bind: String,

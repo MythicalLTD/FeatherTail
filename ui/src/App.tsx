@@ -11,6 +11,7 @@ import Assign from './pages/Assign.tsx'
 import Leases from './pages/Leases.tsx'
 import Pool from './pages/Pool.tsx'
 import Guests from './pages/Guests.tsx'
+import NetworkGuard from './pages/NetworkGuard.tsx'
 import Settings from './pages/Settings.tsx'
 import logo from './assets/featherpanel-logo.png'
 
@@ -27,6 +28,7 @@ export const PAGES: PageDef[] = [
   { id: 'assign', label: 'Assign IP', icon: 'plus-square', group: 'Network', component: Assign },
   { id: 'leases', label: 'Leases', icon: 'hdd-network', group: 'Network', component: Leases },
   { id: 'pool', label: 'Address pool', icon: 'diagram-3', group: 'Network', component: Pool },
+  { id: 'guard', label: 'Network Guard', icon: 'shield-check', group: 'Network', component: NetworkGuard },
   { id: 'guests', label: 'Guests', icon: 'pc-display', group: 'Inventory', component: Guests },
   { id: 'settings', label: 'Settings', icon: 'sliders', group: 'System', component: Settings },
 ]

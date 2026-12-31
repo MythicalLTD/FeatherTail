@@ -1,6 +1,6 @@
 import type { RouteParams } from './types.ts'
 
-export const PAGE_IDS = ['status', 'assign', 'leases', 'pool', 'guests', 'settings'] as const
+export const PAGE_IDS = ['status', 'assign', 'leases', 'pool', 'guests', 'guard', 'settings'] as const
 export type PageId = (typeof PAGE_IDS)[number]
 
 export interface Route {

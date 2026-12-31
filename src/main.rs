@@ -4,6 +4,7 @@ mod configure;
 mod daemon;
 mod dhcp;
 mod dhcp_socket;
+mod guard;
 mod inventory;
 mod openapi;
 mod proxmox;
@@ -247,7 +248,7 @@ async fn main() {
     let result = if run_once {
         daemon.run_once().await
     } else {
-        daemon.run().await
+        daemon.run(dev_mode).await
     };
 
     if let Err(err) = result {

@@ -2,7 +2,7 @@
 
 Proxmox host agent for FeatherPanel. Installs **only via APT** on Proxmox VE nodes (`Depends: pve-manager`).
 
-Provides DHCP lease management by VMID, Proxmox VM/LXC helpers, an HTTP API, and bundled noVNC assets under `/usr/share/novnc-pve`.
+Provides optional [Network Guard and its integration API](docs/network-guard.md), DHCP lease management by VMID, Proxmox VM/LXC helpers, an HTTP API, and bundled noVNC assets under `/usr/share/novnc-pve`.
 
 | Package | Channel | When |
 |---------|---------|------|
@@ -171,6 +171,7 @@ sudo systemctl restart feathertail
 
 The UI has these pages:
 
+- **Network Guard**: review address origins and policy changes, monitor unmatched packets and test filtering for 90 seconds before committing. Includes revision checks and a [TypeScript client](ui/src/networkGuard.ts). Disabled by default.
 - **Status**: listener state, lease and pool counts, every bridge with its pool usage.
 - **Assign IP**: pick a VM/CT (ID + name), then one of its bridges (the MAC comes from the Proxmox config), then a free IP on that bridge.
 - **DHCP Leases**: search, change IP, delete, or add a manual lease for any MAC.
@@ -178,7 +179,7 @@ The UI has these pages:
 - **VMs & CTs**: every NIC with its MAC, bridge and lease.
 - **Settings**: turn the DHCP listener on or off, set the default server IP and lease time, restart the service, change the password, view logs.
 
-FeatherTail **never changes host networking**: no bridges, no addresses, no NAT or iptables. You set up the bridges yourself (e.g. `vmbr1` with `10.0.0.1/24` on the host). FeatherTail answers DHCP and sends each reply out of the interface the request came in on. An IP from the pool is only handed out on the bridge you put it on. The DHCP server identifier is the pool entry's *server IP*, or its gateway when that field is empty.
+FeatherTail leaves bridges, addresses, NAT and routes to the administrator. The optional [Network Guard](docs/network-guard.md) manages its own nftables bridge table when enabled. You set up the bridges yourself (e.g. `vmbr1` with `10.0.0.1/24` on the host). FeatherTail answers DHCP and sends each reply out of the interface the request came in on. An IP from the pool is only handed out on the bridge you put it on. The DHCP server identifier is the pool entry's *server IP*, or its gateway when that field is empty.
 
 Sessions are a `HttpOnly; SameSite=Strict` cookie and expire after 12 hours. The UI is plain HTTP on the API port, so firewall `8686` to trusted IPs or put it behind a TLS reverse proxy.
 

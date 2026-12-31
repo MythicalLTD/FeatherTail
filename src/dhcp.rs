@@ -64,8 +64,7 @@ pub struct AssignLeaseInput {
     pub replace_vmid_leases: bool,
 }
 
-/// One IP the admin put on a bridge. Purely user input: FeatherTail never touches host
-/// networking, it only answers DHCP on that bridge with these values.
+/// DHCP pool entry. Network Guard additionally checks the bridge when matching leases.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, ToSchema)]
 pub struct PoolIp {
     pub ip: String,
@@ -288,6 +287,7 @@ pub struct DhcpService {
     ranges: Vec<DynamicRange>,
     /// Woken whenever a lease is handed out or changed, so Proxmox IP tags update right away.
     lease_changed: std::sync::Arc<tokio::sync::Notify>,
+    pub(crate) guard_changed: std::sync::Arc<tokio::sync::Notify>,
 }
 
 struct ParsedDhcpRequest {
@@ -340,6 +340,7 @@ impl DhcpService {
             config,
             pool,
             ranges,
+            guard_changed: std::sync::Arc::new(tokio::sync::Notify::new()),
             lease_changed: std::sync::Arc::new(tokio::sync::Notify::new()),
         };
         service.ensure_schema().await?;
@@ -477,6 +478,7 @@ impl DhcpService {
             static_lease: true,
         };
 
+        self.guard_changed.notify_one();
         self.lease_changed.notify_one();
 
         info!(
@@ -501,6 +503,7 @@ impl DhcpService {
             .await?;
 
         if result.rows_affected() > 0 {
+            self.guard_changed.notify_one();
             info!(vmid, "dhcp lease deleted from database");
         } else {
             debug!(vmid, "no dhcp lease found to delete");
@@ -523,6 +526,7 @@ impl DhcpService {
         .await?;
 
         if result.rows_affected() > 0 {
+            self.guard_changed.notify_one();
             info!(mac = %normalized, "dhcp lease released by client");
         } else {
             debug!(mac = %normalized, "dhcp release received for unknown mac");
@@ -553,6 +557,7 @@ impl DhcpService {
             return Ok(None);
         }
 
+        self.guard_changed.notify_one();
         debug!(mac = %normalized, lease_end, "dhcp lease renewed in database");
         self.find_lease_by_mac(&normalized).await
     }
@@ -593,6 +598,7 @@ impl DhcpService {
             .execute(&self.pool)
             .await?;
         if result.rows_affected() > 0 {
+            self.guard_changed.notify_one();
             info!(mac = %normalized, "dhcp lease deleted from database");
         }
         Ok(result.rows_affected() > 0)
@@ -714,6 +720,7 @@ impl DhcpService {
         }
         tx.commit().await?;
         info!(count = entries.len(), "dhcp pool entries saved");
+        self.guard_changed.notify_one();
         Ok(entries)
     }
 
@@ -722,10 +729,21 @@ impl DhcpService {
             .bind(ip)
             .execute(&self.pool)
             .await?;
+        if result.rows_affected() > 0 {
+            self.guard_changed.notify_one();
+        }
         Ok(result.rows_affected() > 0)
     }
 
     // ---- Simple dynamic DHCP ([[dhcp.ranges]]) ------------------------------------------
+
+    /// Dynamic guard approvals require one unambiguous, explicitly scoped range.
+    pub(crate) fn range_bridge(&self, ip: &str) -> Option<String> {
+        let ip = ip.parse().ok()?;
+        let mut matches = self.ranges.iter().filter(|r| r.contains(ip));
+        let bridge = matches.next()?.interface.clone()?;
+        matches.next().is_none().then_some(bridge)
+    }
 
     fn range_for(&self, ip: Ipv4Addr, ifname: Option<&str>) -> Option<&DynamicRange> {
         self.ranges
@@ -1089,6 +1107,8 @@ impl DhcpService {
 
         if let Err(e) = self.record_response(&lease.mac, &lease.ip, response_type).await {
             warn!(mac = %lease.mac, error = %e, "failed to record dhcp activity");
+        } else if response_type == DHCP_ACK {
+            self.guard_changed.notify_one();
         }
 
         Ok(())

@@ -13,11 +13,14 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function request<T>(method: string, path: string, body?: unknown, revision?: string): Promise<T> {
   const res = await fetch(`/api/v1${path}`, {
     method,
     credentials: 'same-origin',
-    headers: body !== undefined ? { 'Content-Type': 'application/json' } : {},
+    headers: {
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...(revision ? { 'If-Match': JSON.stringify(revision) } : {}),
+    },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   })
   let data: unknown = null
@@ -40,7 +43,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 export const api = {
   get: <T>(p: string) => request<T>('GET', p),
   post: <T = unknown>(p: string, b: unknown = {}) => request<T>('POST', p, b),
-  put: <T = unknown>(p: string, b: unknown = {}) => request<T>('PUT', p, b),
+  put: <T = unknown>(p: string, b: unknown = {}, revision?: string) => request<T>('PUT', p, b, revision),
   del: <T = unknown>(p: string) => request<T>('DELETE', p),
 }
 

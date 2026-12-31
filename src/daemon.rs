@@ -219,11 +219,12 @@ impl Daemon {
         Ok(())
     }
 
-    pub async fn run(&mut self) -> Result<(), DynError> {
+    pub async fn run(&mut self, dev_mode: bool) -> Result<(), DynError> {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let listener = tokio::net::TcpListener::bind(&self.config.api.bind).await?;
 
         let app = routes::build_app(routes::AppState {
+            guard: crate::guard::Guard::start(&self.config_path, self.dhcp.clone(), dev_mode),
             daemon_name: self.config.daemon.name.clone(),
             store: Arc::clone(&self.dhcp),
             auth: Arc::new(crate::auth::AdminAuth::new(
