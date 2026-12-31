@@ -640,6 +640,10 @@ pub struct LeaseCheck {
     pub neighbor_mac: Option<String>,
     /// The neighbour MAC is the lease's MAC → that exact VM NIC is using the IP.
     pub mac_matches: Option<bool>,
+    /// The IP is on a subnet directly attached to this host (route without `via`). When false,
+    /// ARP can never see it and ping goes out through the uplink, so "no reply" proves nothing.
+    /// `None` when the route lookup itself failed.
+    pub on_link: Option<bool>,
     pub checked_at: i64,
 }
 
@@ -697,7 +701,19 @@ pub async fn check_lease(
     };
     let mac_matches = neighbor_mac.as_ref().map(|m| m.eq_ignore_ascii_case(&lease.mac));
 
-    info!(mac = %lease.mac, ip = %ip_s, ping_ok, ?neighbor_mac, ?mac_matches, "admin ui checked lease");
+    let on_link = match tokio::process::Command::new("ip")
+        .args(["-4", "route", "get", &ip_s])
+        .output()
+        .await
+    {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            Some(!text.split_whitespace().any(|t| t == "via"))
+        }
+        _ => None,
+    };
+
+    info!(mac = %lease.mac, ip = %ip_s, ping_ok, ?neighbor_mac, ?mac_matches, ?on_link, "admin ui checked lease");
     Ok(Json(LeaseCheck {
         mac: lease.mac,
         ip: ip_s,
@@ -705,6 +721,7 @@ pub async fn check_lease(
         ping_ms,
         neighbor_mac,
         mac_matches,
+        on_link,
         checked_at: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)

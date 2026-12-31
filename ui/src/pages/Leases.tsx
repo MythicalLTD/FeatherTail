@@ -310,7 +310,9 @@ export default function Leases({ params }: PageProps) {
  *  - Network: does the IP answer from this host, and is the ARP MAC the VM's own NIC?
  */
 function LeaseHealth({ lease: l, check, onCheck }: { lease: LeaseView; check?: LeaseCheck | 'pending'; onCheck: () => void }) {
-  const acked = l.acked_ip === l.ip && l.last_ack_at != null && l.last_ack_at >= l.lease_start
+  // The server clears ACK/OFFER history when an admin moves the lease to another IP, so an ACK
+  // for this exact IP counts even if the lease was renewed in the UI afterwards.
+  const acked = l.acked_ip === l.ip && l.last_ack_at != null
   const offeredOnly = !acked && l.last_offer_at != null && l.last_offer_at >= l.lease_start
 
   const dhcp = acked ? (
@@ -350,6 +352,16 @@ function LeaseHealth({ lease: l, check, onCheck }: { lease: LeaseView; check?: L
         <span className="badge text-bg-success" title={parts.filter(Boolean).join(' · ')}>
           <i className="bi bi-broadcast me-1" />
           in use{check.mac_matches ? ' ✓MAC' : ''}
+        </span>
+      )
+    } else if (check.on_link === false) {
+      net = (
+        <span
+          className="badge border text-body-secondary"
+          title={`${check.ip} is not on a subnet attached to this host, so ARP can't see it and ping leaves through the uplink. No reply here doesn't mean the VM is down.`}
+        >
+          <i className="bi bi-question-circle me-1" />
+          not checkable from host
         </span>
       )
     } else {
