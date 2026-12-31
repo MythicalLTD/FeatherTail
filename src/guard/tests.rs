@@ -18,6 +18,7 @@ fn guest() -> Port {
             "192.0.2.0/28".into(),
             "2001:db8::2".into(),
         ],
+        origins: BTreeMap::new(),
         dhcp: false,
     }
 }
@@ -59,6 +60,7 @@ fn nft_is_scoped_and_monitor_never_drops() {
     if let Some(dir) = std::env::var_os("FT_TEST_RULES_DIR") {
         for (name, data) in [
             ("monitor", monitor),
+            ("trial", nft::render(Mode::Trial, &[guest()])),
             ("enforce", enforce),
             ("disabled", nft::render(Mode::Disabled, &[])),
         ] {
@@ -142,6 +144,9 @@ fn discovers_direct_and_firewalled_ports_without_snapshots_or_subnet_expansion()
         |p: &Policy, l: &plan::Lease| plan::discover(p, &root, &root, std::slice::from_ref(l));
     let ports = discover(&p, &l).unwrap();
     assert_eq!(ports.len(), 3);
+    assert_eq!(ports[0].origins["164.37.203.19"], ["Reservation"]);
+    assert_eq!(ports[1].origins["2001:db8::3"], ["Cloud-init"]);
+    assert_eq!(ports[2].origins["164.37.203.2"], ["LXC"]);
     assert_eq!(ports[0].sources, ["164.37.203.19"]);
     assert_eq!(ports[1].sources, ["2001:db8::3", "217.216.193.5"]);
     assert_eq!(ports[2].sources, ["164.37.203.2"]);
@@ -180,8 +185,77 @@ fn public_api_contract_includes_authenticated_guard_operations() {
     assert!(doc["security"][0]["bearerAuth"].is_array());
     assert_eq!(
         doc["components"]["schemas"]["Mode"]["enum"],
-        serde_json::json!(["disabled", "monitor", "enforce"])
+        serde_json::json!(["disabled", "monitor", "trial", "enforce"])
     );
     assert!(serde_json::from_str::<Policy>(r#"{"mode":"enforce","bridge":"vmbr0"}"#).is_err());
     assert_eq!(Policy::default().mode, Mode::Disabled);
+}
+
+#[test]
+fn trials_require_monitor_and_never_renew_on_refresh() {
+    let trial = policy(Mode::Trial);
+    let mut state = Status {
+        policy: policy(Mode::Monitor),
+        ports: vec![guest()],
+        last_sync: Some(now()),
+        ..Default::default()
+    };
+    assert!(transition(&state, &trial, &state.ports, true).is_ok());
+    assert!(transition(&state, &trial, &state.ports, false).is_err());
+    state.policy = trial.clone();
+    assert!(transition(&state, &trial, &state.ports, true).is_err());
+    assert!(transition(&state, &policy(Mode::Enforce), &state.ports, true).is_ok());
+    let batch = nft::render(Mode::Trial, &state.ports);
+    assert!(batch.contains("timeout 90s"));
+    assert!(
+        batch
+            .lines()
+            .filter(|l| l.contains("drop"))
+            .all(|l| l.contains("iifname @trial_ports"))
+    );
+    assert!(!nft::render(Mode::Enforce, &state.ports).contains("trial_ports"));
+}
+
+#[test]
+fn revisions_guard_against_lost_updates_and_unconfirmed_trials() {
+    let mut status = Status {
+        revision: "r1".into(),
+        ..Default::default()
+    };
+    assert!(check_version(&status, Some("\"r1\""), Mode::Monitor).is_ok());
+    assert!(check_version(&status, Some("\"r2\""), Mode::Monitor).is_err());
+    assert!(check_version(&status, None, Mode::Trial).is_err());
+    status.policy.mode = Mode::Trial;
+    assert!(check_version(&status, None, Mode::Enforce).is_err());
+    assert!(check_version(&status, Some("\"r1\""), Mode::Enforce).is_ok());
+    assert!(check_version(&status, None, Mode::Disabled).is_ok());
+}
+
+#[test]
+fn preview_reports_reassignment_and_dormant_approvals() {
+    let mut p = policy(Mode::Monitor);
+    let mut next = guest();
+    next.mac = "bc:24:11:2c:85:ff".into();
+    p.manual.push(Grant {
+        bridge: next.bridge.clone(),
+        vmid: 100,
+        nic: next.nic.clone(),
+        mac: guest().mac,
+        source: "192.0.2.17".into(),
+    });
+    let change = review::compare(&[guest()], &[next], &p);
+    assert_eq!(change.added.len(), 3);
+    assert_eq!(change.removed.len(), 3);
+    assert_eq!(change.warnings.len(), 1);
+    assert!(change.warnings[0].contains("192.0.2.17"));
+}
+
+#[test]
+fn activity_is_bounded_and_newest_first() {
+    let mut status = Status::default();
+    for n in 0..50 {
+        status.record(n.to_string())
+    }
+    assert_eq!(status.events.len(), 32);
+    assert_eq!(status.events[0].message, "49");
 }

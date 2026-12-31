@@ -40,13 +40,31 @@ fn invoke(args: &[&str], input: Option<&str>) -> Result<String, String> {
     String::from_utf8(out.stdout).map_err(err)
 }
 
-pub(super) fn inspect() -> Result<Option<BTreeMap<String, u64>>, String> {
+pub(super) struct Snapshot {
+    pub counters: Option<BTreeMap<String, u64>>,
+    pub mayaip: bool,
+    pub has_trial: bool,
+}
+
+pub(super) fn maya_warning() -> String {
+    match invoke(&["list","set","bridge","mayaip","ok4"],None) {
+        Ok(s) if !s.contains("elements =")=>"MayaIP's ok4 set appears empty. Its separate filter may drop ARP and IPv4 even for approved guests. Verify MayaIP before enforcing.".into(),
+        _=>"The MayaIP bridge table is installed. Its rules can still block traffic allowed here.".into(),
+    }
+}
+
+pub(super) fn inspect() -> Result<Snapshot, String> {
     let tables = invoke(&["list", "tables", "bridge"], None)?;
+    let mayaip = tables.lines().any(|s| s.trim() == "table bridge mayaip");
     if !tables
         .lines()
         .any(|s| s.trim() == "table bridge feathertail")
     {
-        return Ok(None);
+        return Ok(Snapshot {
+            counters: None,
+            mayaip,
+            has_trial: false,
+        });
     }
     let output = invoke(&["-j", "list", "table", "bridge", TABLE], None)?;
     let value: serde_json::Value = serde_json::from_str(&output).map_err(err)?;
@@ -63,7 +81,15 @@ pub(super) fn inspect() -> Result<Option<BTreeMap<String, u64>>, String> {
             }
         }
     }
-    Ok(Some(stats))
+    let has_trial = items.iter().any(|i| {
+        i["set"]["name"] == "trial_ports"
+            && i["set"]["elem"].as_array().is_some_and(|s| !s.is_empty())
+    });
+    Ok(Snapshot {
+        counters: Some(stats),
+        mayaip,
+        has_trial,
+    })
 }
 
 pub(super) fn apply(rules: &str) -> Result<(), String> {
@@ -79,10 +105,24 @@ pub(super) fn render(mode: Mode, ports: &[Port]) -> String {
         "table bridge feathertail\ndelete table bridge feathertail\ntable bridge feathertail {\n",
     );
     let mut dispatch = String::new();
-    let action = if mode == Mode::Enforce {
+    if mode == Mode::Trial {
+        // Non-refreshing kernel timeouts keep a crashed agent from stranding guests.
+        let ports = ports
+            .iter()
+            .map(|p| format!("\"{}\"", p.port))
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(out," set trial_ports {{ type ifname; flags timeout; timeout {TRIAL_SECONDS}s; elements = {{ {ports} }}; }}").unwrap();
+    }
+    let action = if matches!(mode, Mode::Enforce | Mode::Trial) {
         "drop"
     } else {
         "accept"
+    };
+    let condition = if mode == Mode::Trial {
+        "iifname @trial_ports "
+    } else {
+        ""
     };
     for (i, p) in ports.iter().enumerate() {
         let mac = &p.mac;
@@ -120,11 +160,16 @@ pub(super) fn render(mode: Mode, ports: &[Port]) -> String {
         }
         writeln!(
             out,
-            "  limit rate 2/second burst 4 packets log prefix \"ft-guard {} {action} \"",
+            "  {condition}limit rate 2/second burst 4 packets log prefix \"ft-guard {} {action} \"",
             p.port
         )
         .unwrap();
-        writeln!(out, "  counter {action} comment \"{}\"\n }}", p.port).unwrap();
+        writeln!(
+            out,
+            "  {condition}counter {action} comment \"{}\"\n }}",
+            p.port
+        )
+        .unwrap();
     }
     writeln!(out," chain {MARKER} {{\n  type filter hook prerouting priority -210; policy accept;\n{dispatch} }}\n}}").unwrap();
     out

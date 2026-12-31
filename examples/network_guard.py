@@ -26,12 +26,14 @@ class NetworkGuard:
         self.token = token
         self.http = urllib.request.build_opener(NoRedirect)
 
-    def _request(self, method, suffix="", policy=None):
+    def _request(self, method, suffix="", policy=None, revision=None):
         data = None if policy is None else json.dumps(policy).encode()
         request = urllib.request.Request(
             self.endpoint + suffix, method=method, data=data,
             headers={"Authorization": "Bearer " + self.token, "Content-Type": "application/json"},
         )
+        if revision is not None:
+            request.add_header("If-Match", json.dumps(revision))
         try:
             with self.http.open(request, timeout=15) as response:
                 return json.load(response)
@@ -45,22 +47,27 @@ class NetworkGuard:
     def preview(self, policy):
         return self._request("POST", "/preview", policy)
 
-    def apply(self, policy):
+    def apply(self, policy, revision=None):
         plan = self.preview(policy)
         if plan["blocked_reason"]:
             raise RuntimeError(plan["blocked_reason"])
-        return self._request("PUT", policy=policy)
+        if revision is not None and revision != plan["revision"]:
+            raise RuntimeError("The policy has changed. Review the current revision.")
+        if revision is None and policy.get("mode") in ("trial", "enforce"):
+            raise ValueError("Pass the reviewed revision for trial or enforcement")
+        return self._request("PUT", policy=policy, revision=plan["revision"])
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("policy", nargs="?", type=Path, help="JSON file to preview")
     parser.add_argument("--apply", action="store_true", help="Replace the full node policy")
+    parser.add_argument("--revision", help="Reviewed revision returned by the node")
     args = parser.parse_args()
     client = NetworkGuard(os.environ["FT_URL"], os.environ["FT_TOKEN"])
     if args.policy:
         policy = json.loads(args.policy.read_text())
-        result = client.apply(policy) if args.apply else client.preview(policy)
+        result = client.apply(policy, args.revision) if args.apply else client.preview(policy)
     elif args.apply:
         parser.error("--apply requires a policy file")
     else:

@@ -130,7 +130,14 @@ pub(super) fn discover(
             if !seen.insert(nic.mac.clone()) {
                 return Err(format!("Duplicate guest MAC {}", nic.mac));
             }
-            let mut sources = BTreeSet::new();
+            let mut origins: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            let mut add = |value: &str, origin: &str| -> Result<(), String> {
+                let labels = origins.entry(source(value)?).or_default();
+                if !labels.iter().any(|s| s == origin) {
+                    labels.push(origin.into());
+                }
+                Ok(())
+            };
             let config_key = if kind == "lxc" {
                 key.clone()
             } else {
@@ -162,7 +169,10 @@ pub(super) fn discover(
                         continue;
                     }
                     // Guest CIDR denotes an interface address, never authorization for the entire subnet.
-                    sources.insert(source(a.split('/').next().unwrap())?);
+                    add(
+                        a.split('/').next().unwrap(),
+                        if kind == "lxc" { "LXC" } else { "Cloud-init" },
+                    )?;
                 }
             }
             for lease in leases {
@@ -176,11 +186,18 @@ pub(super) fn discover(
                 if l.vmid.is_none() && lease.bridge.is_none() {
                     continue;
                 }
-                sources.insert(source(&l.ip)?);
+                add(
+                    &l.ip,
+                    if l.static_lease {
+                        "Reservation"
+                    } else {
+                        "DHCP"
+                    },
+                )?;
             }
             for g in &p.manual {
                 if g.vmid == vmid && g.nic == key && g.bridge == *bridge && g.mac == nic.mac {
-                    sources.insert(source(&g.source)?);
+                    add(&g.source, "Manual")?;
                 }
             }
             ports.push(Port {
@@ -189,7 +206,8 @@ pub(super) fn discover(
                 nic: key,
                 mac: nic.mac.clone(),
                 port: name,
-                sources: sources.into_iter().collect(),
+                sources: origins.keys().cloned().collect(),
+                origins,
                 dhcp,
             });
         }

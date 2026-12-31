@@ -8,9 +8,9 @@ Network Guard checks traffic entering selected Linux bridges from local Proxmox 
 2. Open **Network Guard**, select one guest bridge and click **Preview**. Check each local VMID, NIC, MAC and address. The preview does not call nft or write a policy.
 3. Add any secondary addresses or routed prefixes with **Add IP** on the matching NIC. Check the preview again. An interface configured as `192.0.2.10/24` permits only `192.0.2.10`. A manual `192.0.2.16/28` grants the entire routed range to that port.
 4. Choose **Apply Monitor**. Generate normal traffic, including DNS, DHCP renewals, IPv6 and replies from secondary addresses. Review the unmatched count per port and the kernel log. Counters start over when a new batch replaces the old rules.
-5. Keep console access available. Click **Enforce** only after reviewing the sources and investigating unexpected matches. Test each guest from inside and outside the node. **Apply Monitor** stops FeatherTail drops but keeps counting. **Disable** removes its own table.
+5. Keep console access available. Investigate unexpected matches, then click **Test for 90 seconds**. Check gateway, Internet, DNS and inbound connectivity for each guest. Choose **Keep enforcement** only if these checks pass. Otherwise click **Return to Monitor** or let the trial expire. **Apply Monitor** stops FeatherTail drops but keeps counting. **Disable** removes its own table.
 
-Existing filters can still drop traffic. During a MayaIP migration, check `nft list table bridge mayaip` separately. Resolve any empty allowlist in its owning service. Check secondary IPs against your allocation records before granting them. FeatherTail never imports the addresses a guest claims for itself.
+Existing filters can still drop traffic. Status warns about a detected MayaIP table and an apparently empty `ok4` set. During a MayaIP migration, check `nft list table bridge mayaip` separately. Resolve any empty allowlist in its owning service. Check secondary IPs against your allocation records before granting them. FeatherTail never imports the addresses a guest claims for itself.
 
 ## Integration API
 
@@ -18,12 +18,12 @@ Use the node origin as `FT_URL`. Swagger UI is at `/docs` and the machine-readab
 
 | Method | Path | Successful response |
 | --- | --- | --- |
-| GET | `/api/v1/admin/network-guard` | Saved policy, resolved ports, violation counts, Unix timestamp of the last successful sync and the current error |
-| POST | `/api/v1/admin/network-guard/preview` | Resolved ports, generated rules and a nullable `blocked_reason` |
-| PUT | `/api/v1/admin/network-guard` | Status after applying and saving the full replacement policy |
+| GET | `/api/v1/admin/network-guard` | Current policy, revision, trial deadline, warnings, recent events, resolved ports, violation counts, Unix timestamp of the last successful sync and the current error |
+| POST | `/api/v1/admin/network-guard/preview` | Revision, `changes` (added, removed, warnings), resolved ports, generated rules and a nullable `blocked_reason` |
+| PUT | `/api/v1/admin/network-guard` | Status after applying the full replacement policy |
 | GET | `/api/v1/admin/bridges` | Bridge inventory. Check `present` and select Linux bridges only. |
 
-Use one writer per node. A PUT replaces the whole policy, including manual approvals. Fetch the current policy before editing it. The bridge list shares one mode. Changes to the bridge list or manual approvals require a Monitor pass, which suspends FeatherTail enforcement on the selected node. Schedule that change accordingly.
+Send `If-Match` with the quoted `revision` from the status you reviewed. Starting and confirming a trial require it. Older clients can still apply ordinary updates, including direct Monitor to Enforce, without a revision. Coordinate those writers. A PUT replaces the whole policy, including manual approvals. Fetch the current policy before editing it. The bridge list shares one mode. Changes to the bridge list or manual approvals require a Monitor pass, which suspends FeatherTail enforcement on the selected node. Schedule that change accordingly.
 
 ### Read and preview
 
@@ -40,7 +40,8 @@ ft_request() {
         -H "Authorization: Bearer $FT_TOKEN" \
         -H 'Content-Type: application/json' "$@"
 }
-ft_request "$guard" | jq .
+ft_request "$guard" >before.json
+jq . before.json
 ft_request "$FT_URL/api/v1/admin/bridges" | jq '.[] | select(.present)'
 cat >policy.json <<'JSON'
 {
@@ -63,7 +64,7 @@ Use a lowercase colon-separated MAC. The source can be an individual IPv4 or IPv
 ### Monitor, review, then enforce
 
 ```bash
-ft_request -X PUT "$guard" --data-binary @policy.json | jq .
+ft_request -X PUT "$guard" -H "If-Match: $(jq '.revision' before.json)" --data-binary @policy.json | jq .
 ft_request "$guard" | jq '{ports,violations,last_sync,error}'
 ```
 
@@ -71,8 +72,12 @@ For example, a node with one active container can return the following status.
 
 ```json
 {
+  "revision":"18f65929f83280fd-1",
+  "trial_until":null,
+  "warnings":[],
+  "events":[],
   "policy":{"mode":"monitor","bridges":["v164"],"manual":[]},
-  "ports":[{"bridge":"v164","vmid":100,"nic":"net0","port":"veth100i0","mac":"bc:24:11:00:00:10","sources":["192.0.2.10"],"dhcp":false}],
+  "ports":[{"bridge":"v164","vmid":100,"nic":"net0","port":"veth100i0","mac":"bc:24:11:00:00:10","sources":["192.0.2.10"],"origins":{"192.0.2.10":["LXC"]},"dhcp":false}],
   "violations":{"veth100i0":0},
   "last_sync":1798721451,
   "error":null
@@ -81,22 +86,36 @@ For example, a node with one active container can return the following status.
 
 Treat missing counters as zero for the current batch. Treat a null or stale timestamp or a non-null error as an unknown enforcement state. The saved mode alone is insufficient to confirm protection. Poll the node after migrations or lease updates.
 
-After reviewing Monitor, preview the transition. A null `blocked_reason` indicates that the policy passes the transition checks. PUT repeats validation and checks the actual nft batch.
+`ports[].origins` records why each source is allowed. Look for unexpected manual grants and missing addresses. The latest 32 events are held in memory and reset on restart. A revision changes when the policy, resolved inventory or rules change, and on restart. Counter increments alone leave it unchanged.
+
+### Timed trial
+
+Start from Monitor. Review the current state and preview before sending the PUT. Stop if the revisions differ, `blocked_reason` is non-null, or the inventory is unexpected.
 
 ```bash
-jq '.mode = "enforce"' policy.json >enforce.json
-ft_request -X POST "$guard/preview" --data-binary @enforce.json | jq .
+ft_request "$guard" >monitor-state.json
+jq . monitor-state.json
+jq '.policy | .mode = "trial"' monitor-state.json >trial.json
+ft_request -X POST "$guard/preview" --data-binary @trial.json | jq .
 ```
 
-Run the following separately once the bridge list, inventory and counters look correct.
+```bash
+ft_request -X PUT "$guard" -H "If-Match: $(jq '.revision' monitor-state.json)" --data-binary @trial.json >trial-state.json
+jq . trial-state.json
+```
+
+The trial freezes the reviewed inventory. Avoid migrations and lease changes during this window. `trial_until` is a Unix timestamp in seconds. The kernel expires the trial port set after 90 seconds even if the agent stops. The saved policy stays in Monitor. Status returns to Monitor on the next successful reconciliation. Existing third-party filters still apply.
+
+Only after testing connectivity, confirm with the **trial response revision** before expiry. The server checks the current inventory again.
 
 ```bash
-ft_request -X PUT "$guard" --data-binary @enforce.json | jq .
+jq '.policy | .mode = "enforce"' trial-state.json >enforce.json
+ft_request -X PUT "$guard" -H "If-Match: $(jq '.revision' trial-state.json)" --data-binary @enforce.json | jq .
 ```
 
 ### Rollback
 
-Return to Monitor with the reviewed policy. For a full disable, the second example removes FeatherTail's table and clears the saved selections.
+The following emergency commands unconditionally replace the policy. Check for concurrent edits first. Return to Monitor with the reviewed policy. For a full disable, the second example removes FeatherTail's table and clears the saved selections.
 
 ```bash
 ft_request -X PUT "$guard" --data-binary @policy.json
@@ -116,8 +135,27 @@ If the API is unreachable, use the host console. Stop the agent before removing 
 | 401 | Check the bearer token. |
 | 400, 415, 422 | Check JSON syntax, content type and field types. |
 | 409 | Read the JSON `error`, correct inventory, permissions, policy or the transition, then preview again. |
+| 412 | Missing required revision or stale edit. Fetch status and review again. Never retry automatically with a fresh revision. |
 
 After a client timeout, read status before retrying. The daemon finishes an accepted update even if the HTTP client disconnects.
+
+### TypeScript client
+
+Copy [networkGuard.ts](../ui/src/networkGuard.ts) into a trusted backend with native `fetch` and `AbortSignal.timeout`. Keep the token server-side. This example only previews a trial.
+
+```ts
+import { networkGuard } from './networkGuard'
+const guard = networkGuard(process.env.FT_URL!, process.env.FT_TOKEN!)
+const current = await guard.status()
+if (current.policy.mode !== 'monitor' || current.error) throw Error('Review Monitor first')
+const policy = { ...current.policy, mode: 'trial' as const }
+const plan = await guard.preview(policy)
+if (plan.revision !== current.revision || plan.blocked_reason) {
+  throw Error(plan.blocked_reason || 'Inventory changed')
+}
+console.log(plan.changes, plan.ports)
+// After operator review, call guard.apply(policy, current.revision).
+```
 
 ### Python client
 
@@ -126,8 +164,10 @@ After a client timeout, read status before retrying. The daemon finishes an acce
 ```bash
 python3 examples/network_guard.py
 python3 examples/network_guard.py policy.json
-python3 examples/network_guard.py policy.json --apply
+python3 examples/network_guard.py policy.json --apply --revision "$(jq -r '.revision' before.json)"
 ```
+
+The Python example requires `--revision` for both trial and enforcement. Use the revision from the trial response for confirmation.
 
 ## Source selection and limits
 

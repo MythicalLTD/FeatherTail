@@ -171,7 +171,7 @@ sudo systemctl restart feathertail
 
 The UI has these pages:
 
-- **Network Guard**: preview approved sources, monitor unmatched packets and enforce a reviewed policy on selected Linux bridges. Disabled by default.
+- **Network Guard**: review address origins and policy changes, monitor unmatched packets and test filtering for 90 seconds before committing. Includes revision checks and a [TypeScript client](ui/src/networkGuard.ts). Disabled by default.
 - **Status**: listener state, lease and pool counts, every bridge with its pool usage.
 - **Assign IP**: pick a VM/CT (ID + name), then one of its bridges (the MAC comes from the Proxmox config), then a free IP on that bridge.
 - **DHCP Leases**: search, change IP, delete, or add a manual lease for any MAC.

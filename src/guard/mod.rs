@@ -2,6 +2,20 @@
 //! Policy changes live separately from the DHCP wizard's TOML edits.
 mod nft;
 mod plan;
+pub mod review;
+const TRIAL_SECONDS: i64 = 90;
+const OUTDATED: &str = "The policy or guest inventory has changed. Reload and review it again.";
+
+fn revision() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("{stamp:x}-{:x}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 #[cfg(test)]
 mod tests;
 use crate::dhcp::DhcpService;
@@ -32,6 +46,7 @@ pub enum Mode {
     #[default]
     Disabled,
     Monitor,
+    Trial,
     Enforce,
 }
 
@@ -64,11 +79,20 @@ pub struct Port {
     port: String,
     mac: String,
     sources: Vec<String>,
+    /// Address or prefix mapped to the sources of its authorization.
+    origins: BTreeMap<String, Vec<String>>,
     dhcp: bool,
 }
 
 #[derive(Default, Clone, Serialize, ToSchema)]
 pub struct Status {
+    /// Opaque version of the active policy and inventory. Pass quoted in If-Match.
+    revision: String,
+    /// Unix time when temporary filtering expires. Trial mode is never persisted.
+    trial_until: Option<i64>,
+    warnings: Vec<String>,
+    /// Newest first. Up to 32 changes or errors since process start.
+    events: Vec<review::Event>,
     policy: Policy,
     ports: Vec<Port>,
     /// Unmatched packet counts by ingress port since the current rules were installed.
@@ -94,7 +118,10 @@ fn transition(old: &Status, p: &Policy, ports: &[Port], edit: bool) -> Result<()
     if p.mode == Mode::Disabled {
         return Ok(());
     }
-    if p.mode == Mode::Enforce {
+    if p.mode == Mode::Trial && (!edit || old.policy.mode != Mode::Monitor) {
+        return Err("A trial must start from Monitor and cannot be extended".into());
+    }
+    if matches!(p.mode, Mode::Trial | Mode::Enforce) {
         if edit
             && (old.policy.mode == Mode::Disabled
                 || old.policy.bridges != p.bridges
@@ -138,11 +165,19 @@ impl Guard {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Policy::default()),
             Err(e) => Err(err(e)),
         };
+        let loaded = loaded.and_then(|policy| {
+            if policy.mode == Mode::Trial {
+                Err("Trial cannot be loaded from disk. Restore Monitor.".into())
+            } else {
+                Ok(policy)
+            }
+        });
         let load_error = loaded.as_ref().err().cloned();
         if let Some(e) = &load_error {
             tracing::error!("Network Guard config unreadable: {e}")
         }
         let status = Status {
+            revision: revision(),
             policy: loaded.unwrap_or_default(),
             error: load_error.clone(),
             ..Default::default()
@@ -170,7 +205,7 @@ impl Guard {
                         tokio::time::sleep(Duration::from_millis(200)).await;
                     }
                 }
-                let _ = worker.reconcile(None).await;
+                let _ = worker.reconcile(None, None).await;
             }
         });
         this
@@ -214,20 +249,71 @@ impl Guard {
         Ok(leases)
     }
 
-    async fn reconcile(&self, edit: Option<Policy>) -> Result<Status, String> {
+    async fn reconcile(
+        &self,
+        edit: Option<Policy>,
+        expected: Option<String>,
+    ) -> Result<Status, String> {
         let mut rt = self.state.lock().await;
+        let trial = rt.status.trial_until;
+        if let Some(p) = &edit {
+            check_version(&rt.status, expected.as_deref(), p.mode)?;
+        }
+        // Never replay the timed set on periodic refresh or lease notifications.
+        if edit.is_none() && trial.is_some_and(|until| now() < until) {
+            let counts = tokio::task::spawn_blocking(nft::inspect)
+                .await
+                .map_err(err)?;
+            match counts {
+                Ok(snapshot) if snapshot.has_trial => {
+                    rt.status.violations = snapshot.counters.unwrap_or_default();
+                    rt.status.last_sync = Some(now());
+                    rt.status.error = None;
+                    return Ok(rt.status.clone());
+                }
+                Ok(_) => rt.status.error = Some("Trial expired or removed".into()),
+                Err(e) => {
+                    rt.status.error = Some(e.clone());
+                    return Err(e);
+                }
+            }
+        }
         if let Some(e) = &rt.load_error
             && !edit.as_ref().is_some_and(|p| p.mode == Mode::Disabled)
         {
             return Err(e.clone());
         }
-        let p = edit.as_ref().unwrap_or(&rt.status.policy).clone();
+        let mut p = edit.as_ref().unwrap_or(&rt.status.policy).clone();
+        if trial.is_some() && edit.is_none() {
+            p.mode = Mode::Monitor;
+        }
         if edit.is_none() && p.mode == Mode::Disabled {
             return Ok(rt.status.clone());
         }
         let result = self.attempt(&rt, p, edit.is_some()).await;
         match result {
-            Ok((status, rules)) => {
+            Ok((mut status, rules)) => {
+                let changed = status.policy != rt.status.policy
+                    || status.ports != rt.status.ports
+                    || rules != rt.last_rules;
+                status.revision = if changed {
+                    revision()
+                } else {
+                    rt.status.revision.clone()
+                };
+                status.events = rt.status.events.clone();
+                if changed {
+                    let change = review::compare(&rt.status.ports, &status.ports, &status.policy);
+                    status.record(format!(
+                        "{:?} · {} ports · {} sources added · {} removed",
+                        status.policy.mode,
+                        status.ports.len(),
+                        change.added.len(),
+                        change.removed.len()
+                    ));
+                } else if rt.status.error.is_some() {
+                    status.record("Synchronization recovered".into())
+                }
                 if rules != rt.last_rules {
                     tracing::info!(mode=?status.policy.mode,ports=status.ports.len(),"Network Guard updated")
                 }
@@ -239,6 +325,7 @@ impl Guard {
             Err(e) => {
                 if edit.is_none() {
                     if rt.status.error.as_ref() != Some(&e) {
+                        rt.status.record(format!("Sync failed: {e}"));
                         tracing::warn!("Network Guard: {e}")
                     }
                     rt.status.error = Some(e.clone());
@@ -276,13 +363,34 @@ impl Guard {
         p: Policy,
         edit: bool,
     ) -> Result<(Status, String), String> {
-        let ports = self.inventory(&p).await?;
+        let ports = if rt.status.policy.mode == Mode::Trial
+            && p.mode == Mode::Monitor
+            && rt.status.policy.bridges == p.bridges
+            && rt.status.policy.manual == p.manual
+        {
+            // Let the operator cancel even when Proxmox or SQLite is temporarily down.
+            rt.status.ports.clone()
+        } else {
+            self.inventory(&p).await?
+        };
         let path = self.path.clone();
         let old = rt.status.clone();
         let last = rt.last_rules.clone();
         tokio::task::spawn_blocking(move || {
             transition(&old, &p, &ports, edit)?;
-            let stats = nft::inspect()?;
+            let snapshot = nft::inspect()?;
+            let stats = snapshot.counters;
+            let mut warnings = review::warnings(&ports, &p);
+            if snapshot.mayaip && p.mode != Mode::Disabled {
+                warnings.push(nft::maya_warning());
+            }
+            if old.policy.mode == Mode::Trial
+                && p.mode == Mode::Enforce
+                && (old.trial_until.is_none_or(|t| t <= now()) || !snapshot.has_trial)
+            {
+                return Err("Trial expired or missing. Return to Monitor and review again".into());
+            }
+            let persist = edit && p.mode != Mode::Trial;
             let rules = nft::render(p.mode, &ports);
             let update = if p.mode == Mode::Disabled {
                 stats.is_some()
@@ -290,16 +398,19 @@ impl Guard {
                 rules != last || stats.is_none()
             };
             let tmp = path.with_extension("json.tmp");
-            if edit {
+            let trial_until = (p.mode == Mode::Trial).then(|| now() + TRIAL_SECONDS);
+            if persist {
                 let json = serde_json::to_vec_pretty(&p).map_err(err)?;
                 fs::write(&tmp, json).map_err(err)?;
             }
             if update {
                 nft::apply(&rules)?
             }
-            if edit && let Err(e) = fs::rename(&tmp, &path) {
+            if persist && let Err(e) = fs::rename(&tmp, &path) {
                 if update {
-                    let undo = if last.is_empty() {
+                    let undo = if old.policy.mode == Mode::Trial {
+                        nft::render(Mode::Monitor, &old.ports)
+                    } else if last.is_empty() {
                         nft::render(Mode::Disabled, &[])
                     } else {
                         last
@@ -314,6 +425,8 @@ impl Guard {
             }
             Ok((
                 Status {
+                    warnings,
+                    trial_until,
                     policy: p,
                     ports,
                     violations: if update {
@@ -323,6 +436,7 @@ impl Guard {
                     },
                     last_sync: Some(now()),
                     error: None,
+                    ..Status::default()
                 },
                 rules,
             ))
@@ -335,28 +449,55 @@ impl Guard {
 use crate::routes::AppState;
 use axum::{Json, extract::State, http::StatusCode};
 
+fn check_version(status: &Status, expected: Option<&str>, mode: Mode) -> Result<(), String> {
+    if let Some(value) = expected {
+        if value != format!("\"{}\"", status.revision) {
+            return Err(OUTDATED.into());
+        }
+    } else if mode == Mode::Trial || (status.policy.mode == Mode::Trial && mode == Mode::Enforce) {
+        return Err("Send the quoted revision in If-Match to start or confirm a trial".into());
+    }
+    Ok(())
+}
+
 /// Read policy, resolved guest ports, last sync error and violation counters.
 #[utoipa::path(get,path="/api/v1/admin/network-guard",tag="network-guard",responses((status=200,body=Status)))]
 pub async fn get(State(state): State<AppState>) -> Json<Status> {
     Json(state.guard.state.lock().await.status.clone())
 }
-/// Replace the complete node policy. Apply monitor before enforcing a new configuration.
-#[utoipa::path(put,path="/api/v1/admin/network-guard",tag="network-guard",request_body=Policy,responses((status=200,body=Status),(status=409,description="Unsafe policy or backend unavailable")))]
+/// Replace the node policy. A 90-second trial requires Monitor and a quoted revision.
+/// Confirm with enforce and the new revision. Unconfirmed trials fall back to Monitor.
+#[utoipa::path(put,path="/api/v1/admin/network-guard",tag="network-guard",params(("If-Match"=Option<String>,Header,description="Quoted revision from GET. Required for trial and confirmation.")),request_body=Policy,responses((status=412,description="Stale policy or inventory"),(status=200,body=Status),(status=409,description="Unsafe policy or backend unavailable")))]
 pub async fn update(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(policy): Json<Policy>,
 ) -> Result<Json<Status>, (StatusCode, Json<serde_json::Value>)> {
     // Finish the transaction even if the HTTP client disconnects.
-    tokio::spawn(async move { state.guard.reconcile(Some(policy)).await })
+    let expected = headers
+        .get("if-match")
+        .map(|v| v.to_str().unwrap_or("").to_string());
+    tokio::spawn(async move { state.guard.reconcile(Some(policy), expected).await })
         .await
         .map_err(err)
         .and_then(|r| r)
         .map(Json)
-        .map_err(|e| (StatusCode::CONFLICT, Json(serde_json::json!({"error":e}))))
+        .map_err(|e| {
+            (
+                if e == OUTDATED {
+                    StatusCode::PRECONDITION_FAILED
+                } else {
+                    StatusCode::CONFLICT
+                },
+                Json(serde_json::json!({"error":e})),
+            )
+        })
 }
 
 #[derive(Serialize, ToSchema)]
 pub struct Preview {
+    revision: String,
+    changes: review::Review,
     ports: Vec<Port>,
     /// Null if the current mode and inventory allow the proposed change.
     blocked_reason: Option<String>,
@@ -370,15 +511,17 @@ pub async fn preview(
     State(state): State<AppState>,
     Json(policy): Json<Policy>,
 ) -> Result<Json<Preview>, (StatusCode, Json<serde_json::Value>)> {
+    let rt = state.guard.state.lock().await;
     let ports = state
         .guard
         .inventory(&policy)
         .await
         .map_err(|e| (StatusCode::CONFLICT, Json(serde_json::json!({"error":e}))))?;
-    let rt = state.guard.state.lock().await;
     let blocked_reason = transition(&rt.status, &policy, &ports, true).err();
     let rules = nft::render(policy.mode, &ports);
     Ok(Json(Preview {
+        revision: rt.status.revision.clone(),
+        changes: review::compare(&rt.status.ports, &ports, &policy),
         ports,
         blocked_reason,
         rules,

@@ -41,6 +41,8 @@ impl Modify for SecurityAddon {
     ),
     components(
         schemas(
+            crate::guard::review::Event,
+            crate::guard::review::Review,
             crate::guard::Preview,
             crate::guard::Status,
             crate::guard::Policy,
