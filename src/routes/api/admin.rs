@@ -642,7 +642,8 @@ pub struct LeaseCheck {
     pub mac_matches: Option<bool>,
     /// The IP is on a subnet directly attached to this host (route without `via`). When false,
     /// ARP can never see it and ping goes out through the uplink, so "no reply" proves nothing.
-    pub on_link: bool,
+    /// `None` when the route lookup itself failed.
+    pub on_link: Option<bool>,
     pub checked_at: i64,
 }
 
@@ -707,12 +708,12 @@ pub async fn check_lease(
     {
         Ok(out) if out.status.success() => {
             let text = String::from_utf8_lossy(&out.stdout);
-            !text.split_whitespace().any(|t| t == "via")
+            Some(!text.split_whitespace().any(|t| t == "via"))
         }
-        _ => false,
+        _ => None,
     };
 
-    info!(mac = %lease.mac, ip = %ip_s, ping_ok, ?neighbor_mac, ?mac_matches, on_link, "admin ui checked lease");
+    info!(mac = %lease.mac, ip = %ip_s, ping_ok, ?neighbor_mac, ?mac_matches, ?on_link, "admin ui checked lease");
     Ok(Json(LeaseCheck {
         mac: lease.mac,
         ip: ip_s,
