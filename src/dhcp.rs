@@ -445,6 +445,9 @@ impl DhcpService {
                  dns_servers = excluded.dns_servers, \
                  lease_start = excluded.lease_start, \
                  lease_end = excluded.lease_end, \
+                 last_offer_at = CASE WHEN dhcp_leases.ip = excluded.ip THEN dhcp_leases.last_offer_at END, \
+                 last_ack_at = CASE WHEN dhcp_leases.ip = excluded.ip THEN dhcp_leases.last_ack_at END, \
+                 acked_ip = CASE WHEN dhcp_leases.ip = excluded.ip THEN dhcp_leases.acked_ip END, \
                  state = 'active', \
                  static_flag = 1, \
                  updated_at = excluded.updated_at",

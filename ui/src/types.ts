@@ -131,6 +131,7 @@ export interface LeaseCheck {
   ping_ms: number | null
   neighbor_mac: string | null
   mac_matches: boolean | null
+  on_link: boolean
   checked_at: number
 }
 
