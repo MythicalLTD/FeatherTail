@@ -19,6 +19,9 @@ impl Modify for SecurityAddon {
 #[derive(OpenApi)]
 #[openapi(
     paths(
+        crate::guard::preview,
+        crate::guard::get,
+        crate::guard::update,
         crate::routes::api::system::health,
         crate::routes::api::system::stats,
         crate::routes::api::system::diagnostics,
@@ -38,6 +41,12 @@ impl Modify for SecurityAddon {
     ),
     components(
         schemas(
+            crate::guard::Preview,
+            crate::guard::Status,
+            crate::guard::Policy,
+            crate::guard::Grant,
+            crate::guard::Port,
+            crate::guard::Mode,
             crate::routes::api::system::HealthResponse,
             crate::routes::api::system::StatsResponse,
             crate::routes::api::system::MemoryStats,
@@ -75,6 +84,7 @@ impl Modify for SecurityAddon {
         )
     ),
     tags(
+        (name = "network-guard", description = "Per-node guest source filtering and audit"),
         (name = "system", description = "System endpoints"),
         (name = "proxmox", description = "Proxmox read endpoints"),
         (name = "dhcp", description = "DHCP lease management endpoints"),

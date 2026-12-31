@@ -33,6 +33,8 @@ pub fn router(state: AppState) -> Router<AppState> {
             post(containers::set_root_password),
         )
         // Admin web UI endpoints (session cookie or bearer token).
+        .route("/admin/network-guard/preview", post(crate::guard::preview))
+        .route("/admin/network-guard", get(crate::guard::get).put(crate::guard::update))
         .route("/admin/overview", get(admin::overview))
         .route("/admin/bridges", get(admin::bridges))
         .route("/admin/guests", get(admin::guests))

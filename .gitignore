@@ -15,3 +15,7 @@ ui/dist/
 
 # local dev state
 dev/data/
+
+# Node-specific Network Guard policy
+*.guard.json
+*.guard.json.tmp

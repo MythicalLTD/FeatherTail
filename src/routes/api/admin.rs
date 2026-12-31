@@ -1,7 +1,7 @@
 //! Endpoints backing the built-in admin web UI (`/ui`). Also usable with the bearer token.
 //!
-//! Everything here is driven by admin input: FeatherTail never creates bridges or changes host
-//! networking. A "pool IP" is just "this IP is handed out on this bridge with this gateway".
+//! Pool operations never create bridges or change host addresses. The opt-in Network Guard
+//! manages its own nftables table separately.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::Ipv4Addr;
