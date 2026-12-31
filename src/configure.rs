@@ -172,7 +172,7 @@ pub fn run(config_path: &str) -> Result<(), String> {
 }
 
 fn ask_range() -> Result<DhcpRange, String> {
-    let bridges = list_bridges();
+    let bridges = crate::inventory::bridge_names(Path::new("/sys/class/net"));
     if !bridges.is_empty() {
         let shown: Vec<String> = bridges
             .iter()
@@ -243,19 +243,6 @@ fn default_span(gateway: Ipv4Addr, cidr: u8) -> (String, String) {
 
 fn iface_label(iface: &str) -> String {
     if iface.is_empty() { "any interface:".into() } else { format!("{iface}:") }
-}
-
-fn list_bridges() -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
-        return Vec::new();
-    };
-    let mut out: Vec<String> = entries
-        .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().to_string())
-        .filter(|n| n.starts_with("vmbr"))
-        .collect();
-    out.sort();
-    out
 }
 
 /// First IPv4 address of an interface, via `ip -4 -o addr show dev <iface>`.

@@ -93,7 +93,7 @@ firewall_deny_vmids = []
 sudo feathertail configure
 ```
 
-The wizard asks whether the node is used with FeatherPanel, as a simple DHCP server only, or both. Then it asks for the token, the listen address, the DHCP on/off switch and the range (bridge, gateway, CIDR, first/last IP, DNS). It detects the bridges (`vmbr*`) and their IP addresses, so the defaults usually just need Enter. In DHCP-only mode it generates a token for you and prints it; that token is also your web UI login. The wizard edits `/etc/feathertail/feathertail.toml` in place, keeps your comments, and can restart the service when it is done.
+The wizard asks whether the node is used with FeatherPanel, as a simple DHCP server only, or both. Then it asks for the token, the listen address, the DHCP on/off switch and the range (bridge, gateway, CIDR, first/last IP, DNS). The wizard and admin UI suggest local Linux bridges, including applied Proxmox SDN VNets such as `v164` and `v217`. The wizard lists `vmbr*` interfaces first and detects IPv4 settings when available. Choose the VNet ID as the DHCP interface and verify the gateway and pool before enabling DHCP. Avoid running two DHCP servers on the same network. In DHCP-only mode it generates a token for you and prints it; that token is also your web UI login. The wizard edits `/etc/feathertail/feathertail.toml` in place, keeps your comments, and can restart the service when it is done.
 
 ### Simple DHCP (without FeatherPanel)
 

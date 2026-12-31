@@ -1608,6 +1608,24 @@ mod tests {
     }
 
     #[test]
+    fn sdn_pool_and_range_accept_vnet_ids() {
+        assert!(pool_ip("10.0.0.40", "v217").validate().is_ok());
+        let config = DhcpRange {
+            interface: "v164".into(),
+            start: "10.0.0.10".into(),
+            end: "10.0.0.20".into(),
+            gateway: "10.0.0.1".into(),
+            cidr: 24,
+            dns_servers: vec!["1.1.1.1".into()],
+            server_ip: None,
+            lease_time_secs: None,
+        };
+        let range = DynamicRange::from_config(&config, 600).unwrap();
+        assert!(range.serves_interface(Some("v164")));
+        assert!(!range.serves_interface(Some("v217")));
+    }
+
+    #[test]
     fn pool_ip_validation() {
         let mut ok = pool_ip("10.0.0.40", "vmbr1");
         ok.validate().unwrap();

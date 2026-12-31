@@ -216,18 +216,33 @@ fn parse_nic(key: &str, kind: &str, value: &str) -> Option<GuestNic> {
     })
 }
 
+/// Applied Proxmox SDN VNets appear as Linux bridges under their VNet IDs.
+/// Keep vmbr* suggestions for Open vSwitch and skip per-guest firewall bridges.
+pub(crate) fn bridge_names(net: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(net) else {
+        return Vec::new();
+    };
+    let mut names: Vec<_> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            if name.starts_with("fwbr") {
+                return None;
+            }
+            (name.starts_with("vmbr") || entry.path().join("bridge").is_dir()).then_some(name)
+        })
+        .collect();
+    // Preserve the wizard's existing default when SDN bridges sort before vmbr0.
+    names.sort_by(|a, b| b.starts_with("vmbr").cmp(&a.starts_with("vmbr")).then(a.cmp(b)));
+    names
+}
+
 /// Bridges that exist on this host right now. Used only as suggestions in the UI.
 pub async fn list_host_bridges() -> Vec<HostBridge> {
     let mut bridges: Vec<HostBridge> = Vec::new();
-    let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
-        return bridges;
-    };
-    for entry in entries.flatten() {
-        if !entry.path().join("bridge").exists() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        let state = std::fs::read_to_string(entry.path().join("operstate"))
+    let net = Path::new("/sys/class/net");
+    for name in bridge_names(net) {
+        let state = std::fs::read_to_string(net.join(&name).join("operstate"))
             .ok()
             .map(|s| s.trim().to_owned());
         bridges.push(HostBridge {
@@ -265,6 +280,22 @@ pub async fn list_host_bridges() -> Vec<HostBridge> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovers_sdn_bridges_and_keeps_vmbr_defaults() {
+        let root = std::env::temp_dir().join(format!("feathertail-net-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        for name in ["v217", "v164", "vmbr0", "fwbr101i0", "private"] {
+            std::fs::create_dir_all(root.join(name).join("bridge")).unwrap();
+        }
+        for name in ["vmbr9", "eno1", "tap101i0", "veth100"] {
+            std::fs::create_dir(root.join(name)).unwrap();
+        }
+        let names = bridge_names(&root);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(names, ["vmbr0", "vmbr9", "private", "v164", "v217"]);
+        assert!(bridge_names(&root).is_empty());
+    }
 
     #[test]
     fn parses_qemu_nics_and_skips_snapshots() {
